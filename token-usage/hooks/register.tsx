@@ -53,8 +53,8 @@ const parse = (iso?: string) => {
 
 const LIMIT_NAMES: Record<string, string> = {
   five_hour: '5 小时限额',
-  seven_day: '7 天限额',
-  seven_day_fable: 'Fable 7 天限额',
+  seven_day: '周限额',
+  seven_day_fable: 'Fable 周限额',
   spend_limit: '消费限额',
 }
 

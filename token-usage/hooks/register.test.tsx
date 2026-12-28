@@ -180,7 +180,7 @@ test('the pane shows the Fable weekly limit, fetched at most every 5 minutes', a
   const texts = async () => (await ui.findAll({ type: 'Text' })).map(x => x.text)
   const fable = async () => {
     const all = await texts()
-    const at = all.findIndex(t => t.includes('Fable 7 天限额'))
+    const at = all.findIndex(t => t.includes('Fable 周限额'))
     return at < 0 ? [] : all.slice(at, at + 2)
   }
   expect((await fable())[0]).toContain('10%')
