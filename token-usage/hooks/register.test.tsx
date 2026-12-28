@@ -134,3 +134,76 @@ test('the pane shows usage, trend, tools, limits and its controls', async ($, on
   expect(toasts).toContain('上下文已压缩：150.0k → 20.0k')
   await ui.unmount()
 })
+
+test('the pane shows the Fable weekly limit, fetched at most every 5 minutes', async ($, on) => {
+  let now = T0
+  let percent = 10
+  let status = 200
+  const urls: string[] = []
+  on('clock.now', () => ({ value: now }))
+  on('command.register', () => ({ value: { command: 'tokens' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.authorize', () => ({ value: { handle: 'h', kind: 'bearer' } }))
+  on('session.usage', () => ({
+    value: {
+      startedAt: 0,
+      context: { window: 200000 },
+      rateLimits: [{ kind: 'seven_day', percentUsed: 5, resetsAt: '2026-10-25T10:00:00Z' }],
+    },
+  }))
+  on('http.fetch', (_, e) => {
+    urls.push(e.url)
+    // 接口每次返回的重置时刻有亚秒抖动，不应打断速度采样
+    const resets_at = `2026-10-25T10:00:00.${urls.length}00000+00:00`
+    const limits = [
+      { kind: 'weekly_all', percent: 5, resets_at, scope: null },
+      { kind: 'weekly_scoped', percent, resets_at, scope: { model: { display_name: 'Fable' } } },
+      { kind: 'weekly_scoped', percent: 77, resets_at, scope: { model: { display_name: 'Other' } } },
+    ]
+    return { value: { status, ok: status === 200, headers: {}, text: status === 200 ? JSON.stringify({ limits }) : '' } }
+  })
+
+  const settle = async () => {
+    for (let i = 0; i < 2000; i++) await Promise.resolve()
+  }
+  const turn = async (turnId: string) => {
+    await $.turn.complete({ answer: '', isAborted: false, reason: 'answer', turnId, durationMs: 1000, usage: usage(1, 1) })
+    await settle()
+  }
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await settle()
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const texts = async () => (await ui.findAll({ type: 'Text' })).map(x => x.text)
+  const fable = async () => {
+    const all = await texts()
+    const at = all.findIndex(t => t.includes('Fable 7 天限额'))
+    return at < 0 ? [] : all.slice(at, at + 2)
+  }
+  expect((await fable())[0]).toContain('10%')
+  expect((await fable())[1]).toContain('速度采样中')
+  expect((await texts()).some(t => t.includes('77%'))).toBe(false)
+
+  // 5 分钟内不重复请求
+  now = T0 + 60_000
+  await turn('t1')
+  expect(urls).toEqual(['https://api.anthropic.com/api/oauth/usage'])
+
+  now = T0 + HOUR
+  percent = 40
+  await turn('t2')
+  expect(urls.length).toBe(2)
+  expect((await fable())[0]).toContain('40%')
+  expect((await fable())[1]).toContain('耗尽')
+
+  // 请求失败时保留上次的数值
+  now = T0 + 2 * HOUR
+  status = 429
+  await turn('t3')
+  expect(urls.length).toBe(3)
+  expect((await fable())[0]).toContain('40%')
+  await ui.unmount()
+})

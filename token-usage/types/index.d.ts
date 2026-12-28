@@ -41,6 +41,9 @@ declare module 'claude-code' {
       pendingSkills: string[]
       lastSkills: string[]
       limitBase: Record<string, LimitBase>
+      // Fable 模型单独的 7 天限额，及上次请求的时刻（毫秒）
+      fable: Limit | null
+      fableAt: number
       breakdown: Slice[] | null
       isWarned: boolean
     }

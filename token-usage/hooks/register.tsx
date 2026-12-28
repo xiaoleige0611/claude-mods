@@ -6,6 +6,8 @@ import type { Limit, LimitBase, Meter, Slice, Tokens, TurnSample } from '../type
 const PANE = 'token-usage'
 const ZERO: Tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0 }
 const TREND = 20
+const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
+const FABLE_EVERY = 5 * 60_000
 
 const total = atom({ plugin: 'token-usage', key: 'total' } as const, ZERO)
 const last = atom({ plugin: 'token-usage', key: 'last' } as const, null)
@@ -17,6 +19,8 @@ const skills = atom({ plugin: 'token-usage', key: 'skills' } as const, {})
 const pendingSkills = atom({ plugin: 'token-usage', key: 'pendingSkills' } as const, [])
 const lastSkills = atom({ plugin: 'token-usage', key: 'lastSkills' } as const, [])
 const limitBase = atom({ plugin: 'token-usage', key: 'limitBase' } as const, {})
+const fable = atom({ plugin: 'token-usage', key: 'fable' } as const, null)
+const fableAt = atom({ plugin: 'token-usage', key: 'fableAt' } as const, 0)
 const breakdown = atom({ plugin: 'token-usage', key: 'breakdown' } as const, null)
 const isWarned = atom({ plugin: 'token-usage', key: 'isWarned' } as const, false)
 
@@ -50,6 +54,7 @@ const parse = (iso?: string) => {
 const LIMIT_NAMES: Record<string, string> = {
   five_hour: '5 小时限额',
   seven_day: '7 天限额',
+  seven_day_fable: 'Fable 7 天限额',
   spend_limit: '消费限额',
 }
 
@@ -85,7 +90,9 @@ const measure = async ($: EngineInterface, e: Measured) => {
   const now = await $.clock.now()
   const bases = await read($, limitBase)
   const next: Record<string, LimitBase> = {}
-  for (const r of e.rateLimits) {
+  const scoped = await read($, fable)
+  const limits = scoped ? [...e.rateLimits, scoped] : e.rateLimits
+  for (const r of limits) {
     const base = bases[r.kind]
     // 窗口重置（resetsAt 变了）或占用回落时重新起算
     const isSame = base && base.resetsAt === r.resetsAt && base.percentUsed <= r.percentUsed
@@ -94,7 +101,7 @@ const measure = async ($: EngineInterface, e: Measured) => {
   await update($, limitBase, () => next)
   await update($, meter, () => ({
     context: { tokens: e.context.tokens, window: e.context.window, percent: e.context.percent },
-    rateLimits: e.rateLimits.map(r => project(r, next[r.kind], now)),
+    rateLimits: limits.map(r => project(r, next[r.kind], now)),
     usd: e.cost?.usd,
   }))
 
@@ -106,6 +113,34 @@ const measure = async ($: EngineInterface, e: Measured) => {
   } else if (pct < 70 && warned) {
     await update($, isWarned, () => false)
   }
+}
+
+type UsageLimit = {
+  kind: string
+  percent: number
+  resets_at: string | null
+  scope: { model: { display_name: string } | null } | null
+}
+
+// 引擎推送的限额不分模型，Fable 的单独限额从 /usage 所用的接口读取；失败时保留上次的值
+const loadFable = async ($: EngineInterface) => {
+  const now = await $.clock.now()
+  if (now - (await read($, fableAt)) < FABLE_EVERY) return
+  await update($, fableAt, () => now)
+  const auth = await $.session.authorize()
+  if (auth?.kind !== 'bearer') return
+  const res = await $.http.fetch(USAGE_URL, {
+    auth: auth.handle,
+    headers: { 'anthropic-beta': 'oauth-2025-04-20' },
+  })
+  if (!res.ok) return
+  const { limits = [] } = JSON.parse(res.text) as { limits?: UsageLimit[] }
+  const found = limits.find(l => l.kind === 'weekly_scoped' && l.scope?.model?.display_name === 'Fable')
+  // 重置时刻有亚秒抖动，取整到分钟，否则速度基准会反复重置
+  const reset = parse(found?.resets_at ?? undefined)
+  const resetsAt = reset === undefined ? undefined : new Date(Math.round(reset / 60_000) * 60_000).toISOString()
+  await update($, fable, () => (found ? { kind: 'seven_day_fable', percentUsed: found.percent, resetsAt } : null))
+  await measure($, await $.session.usage())
 }
 
 const loadBreakdown = async ($: EngineInterface) => {
@@ -134,7 +169,11 @@ const compact = async ($: EngineInterface) => {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'tokens', description: '打开 Token 用量实时面板' })
-    void $.session.usage().then(u => measure($, u))
+    void $.session
+      .usage()
+      .then(u => measure($, u))
+      .then(() => loadFable($))
+      .catch(() => {})
     void $.ui.open({ id: PANE, title: 'Token 用量' })
 
     return next(e)
@@ -193,6 +232,7 @@ export const register: Register = on => {
         await update($, turnLog, log => [...log, sample].slice(-TREND))
       }
     }
+    if (!e.agentId) void loadFable($).catch(() => {})
 
     return next(e)
   })
